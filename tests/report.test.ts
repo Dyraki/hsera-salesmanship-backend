@@ -29,7 +29,7 @@ const superAdminToken = jwt.sign(
   { expiresIn: '1h' }
 );
 
-// Staff with REPORT_WEEKLY_DISTRICT permission
+// Staff with Report permissions (Weekly District & KPI)
 const staffWithReportPermissionToken = jwt.sign(
   {
     sub: 'user-staff-report',
@@ -40,6 +40,7 @@ const staffWithReportPermissionToken = jwt.sign(
     },
     permissions: [
       { menuId: SYSTEM_MENU_IDS.REPORT_WEEKLY_DISTRICT, enable: true, level: 1 },
+      { menuId: SYSTEM_MENU_IDS.REPORT_KPI, enable: true, level: 1 },
     ],
   },
   SECRET,
@@ -289,6 +290,8 @@ describe('Weekly District Report API Tests', () => {
       expect(w0.kunjungan).toHaveProperty('realisasi');
       expect(w0.kunjungan).toHaveProperty('target');
       expect(w0.kunjungan).toHaveProperty('achievementPercent');
+      expect(data).toHaveProperty('districtBdMatrix');
+      expect(Array.isArray(data.districtBdMatrix)).toBe(true);
     });
   });
 
@@ -312,6 +315,7 @@ describe('Weekly District Report API Tests', () => {
       expect(data).toHaveProperty('summary');
       expect(data).toHaveProperty('notationTrend');
       expect(data).toHaveProperty('brandMatrix');
+      expect(data).toHaveProperty('brandBdWeeklyMatrix');
       expect(data).toHaveProperty('skuMatrix');
 
       // Validate brandMatrix
@@ -364,6 +368,66 @@ describe('Weekly District Report API Tests', () => {
         expect(trend0).toHaveProperty('brandCount');
         expect(trend0).toHaveProperty('avgStock');
         expect(trend0).toHaveProperty('avgBuy');
+      }
+    });
+  });
+
+  describe('Report Month (MTD & Daily Brand Growth) API', () => {
+    it('GET /api/salesmanship/reports/month without REPORT_MONTH permission should return 403', async () => {
+      try {
+        await axios.get(`${BASE_URL}/api/salesmanship/reports/month`, {
+          headers: { Authorization: `Bearer ${staffNoPermissionToken}` },
+        });
+        expect.fail('Should fail with 403');
+      } catch (err: any) {
+        expect(err.response.status).toBe(403);
+      }
+    });
+
+    it('GET /api/salesmanship/reports/month should return effectiveDayGap, daily brand matrix, and brand filter support', async () => {
+      const res = await axios.get(
+        `${BASE_URL}/api/salesmanship/reports/month?year=2026&month=11&cutoffDay=15&comparisonMode=SAME_DAY`,
+        { headers: { Authorization: `Bearer ${superAdminToken}` } }
+      );
+      expect(res.status).toBe(200);
+      expect(res.data.success).toBe(true);
+
+      const data = res.data.data;
+      expect(data.header.year).toBe(2026);
+      expect(data.header.month).toBe(11);
+      expect(data.header.cutoffDay).toBe(15);
+      expect(data.header.prevComparableCutoffDay).toBe(15);
+      expect(data.header.comparisonMode).toBe('SAME_DAY');
+      expect(Array.isArray(data.header.availableMonths)).toBe(true);
+      expect(Array.isArray(data.header.availableBrands)).toBe(true);
+
+      expect(data.summary).toHaveProperty('effectiveDayGap');
+      expect(data.summary.effectiveDayGap).toHaveProperty('currEffectiveDays');
+      expect(data.summary.effectiveDayGap).toHaveProperty('prevEffectiveDays');
+      expect(data.summary.effectiveDayGap).toHaveProperty('gapEffectiveDays');
+      expect(data.summary.effectiveDayGap).toHaveProperty('effectiveDailyGrowthPercent');
+
+      expect(Array.isArray(data.brandSummary.dayHeaders)).toBe(true);
+      expect(data.brandSummary.dayHeaders.length).toBe(15);
+      expect(Array.isArray(data.brandSummary.rows)).toBe(true);
+      if (data.brandSummary.rows.length > 0) {
+        const b0 = data.brandSummary.rows[0];
+        expect(b0).toHaveProperty('byDay');
+        expect(b0).toHaveProperty('effectiveDailyGrowthPercent');
+        expect(b0).toHaveProperty('dailyStats');
+      }
+
+      // Filter by single brandId
+      if (data.header.availableBrands.length > 0) {
+        const brandId = data.header.availableBrands[0].id;
+        const brandRes = await axios.get(
+          `${BASE_URL}/api/salesmanship/reports/month?year=2026&month=11&cutoffDay=15&brandId=${brandId}`,
+          { headers: { Authorization: `Bearer ${superAdminToken}` } }
+        );
+        expect(brandRes.status).toBe(200);
+        expect(brandRes.data.data.header.brandId).toBe(brandId);
+        expect(brandRes.data.data.brandSummary.rows.length).toBe(1);
+        expect(brandRes.data.data.header.availableBrands.length).toBeGreaterThan(1);
       }
     });
   });

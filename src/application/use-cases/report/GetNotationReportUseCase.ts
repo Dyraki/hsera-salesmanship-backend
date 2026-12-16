@@ -93,6 +93,40 @@ export interface BrandNotationMatrixData {
   consolidation: BrandNotationAbsoluteItem;
 }
 
+export interface BrandBdWeeklyCell {
+  callmade: number;
+  bd: number;
+  bdPercent: number;
+  orderBd: number;
+  orderBdPercent: number;
+}
+
+export interface BrandBdWeeklyRow {
+  urutan: number;
+  brandId: string;
+  kodeBrand: string;
+  namaBrand: string;
+  kategori?: string;
+  byWeek: Record<number, BrandBdWeeklyCell>;
+  avgBdPercent: number;
+  avgOrderBdPercent: number;
+  latestBdPercent: number;
+  prevBdPercent: number;
+  wowDeltaPercentPoints: number;
+  latestBdCount: number;
+  prevBdCount: number;
+  wowDeltaOutlets: number;
+}
+
+export interface BrandBdWeeklyMatrixData {
+  weeks: SkuSalesWeekColumn[];
+  latestWeekNumber: number;
+  prevWeekNumber: number;
+  callmadeByWeek: Record<number, number>;
+  rows: BrandBdWeeklyRow[];
+  consolidation: BrandBdWeeklyRow;
+}
+
 export interface NotationReportResponse {
   header: {
     year: number;
@@ -114,6 +148,7 @@ export interface NotationReportResponse {
   };
   notationTrend: NotationDataPoint[];
   brandMatrix: BrandNotationMatrixData;
+  brandBdWeeklyMatrix?: BrandBdWeeklyMatrixData;
   skuMatrix: {
     weeks: SkuSalesWeekColumn[];
     skuRows: SkuSalesRow[];
@@ -736,6 +771,212 @@ export class GetNotationReportUseCase {
       bpjPercent: Math.round((grandBpjSum / brandCount) * 10) / 10,
     };
 
+    // 6. Build Weekly BD Progress Matrix per Brand (W40..W52)
+    const whereQuarterSql = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
+
+    interface RawQuarterWeekCall {
+      kodeMinggu: number;
+      calls: number;
+    }
+
+    interface RawQuarterBrandBd {
+      kodeMinggu: number;
+      brandId: string;
+      bd: number;
+      orderBd: number;
+    }
+
+    const [quarterWeekCalls, quarterBrandBdRows] = await Promise.all([
+      prisma.$queryRaw<RawQuarterWeekCall[]>(Prisma.sql`
+        SELECT
+          r.kode_minggu as "kodeMinggu",
+          COALESCE(SUM(r.jumlah_kunjungan), 0)::int as "calls"
+        FROM trx_rekap_harian r
+        ${whereQuarterSql}
+        GROUP BY r.kode_minggu
+      `),
+      prisma.$queryRaw<RawQuarterBrandBd[]>(Prisma.sql`
+        SELECT
+          r.kode_minggu as "kodeMinggu",
+          n.brand_id::text as "brandId",
+          COALESCE(SUM(CASE WHEN UPPER(notasi.kode) IN ('SK', 'SL', 'OOS', 'SD', 'SB') THEN n.nilai ELSE 0 END), 0)::float as "bd",
+          COALESCE(SUM(CASE WHEN UPPER(notasi.kode) IN ('SK', 'OOS', 'SB') THEN n.nilai ELSE 0 END), 0)::float as "orderBd"
+        FROM trx_rekap_harian_nilai n
+        JOIN trx_rekap_harian r ON r.id = n.rekap_id
+        JOIN mst_notasi notasi ON notasi.id = n.notasi_id
+        ${whereQuarterSql} ${brandFilterSql}
+        GROUP BY r.kode_minggu, n.brand_id
+      `),
+    ]);
+
+    const callmadeByWeek: Record<number, number> = {};
+    filteredWeekNumbers.forEach((km) => {
+      callmadeByWeek[km] = 0;
+    });
+    quarterWeekCalls.forEach((row) => {
+      callmadeByWeek[row.kodeMinggu] = Number(row.calls) || 0;
+    });
+
+    const brandWeekBdMap = new Map<string, RawQuarterBrandBd>();
+    quarterBrandBdRows.forEach((row) => {
+      brandWeekBdMap.set(`${row.kodeMinggu}_${row.brandId}`, row);
+    });
+
+    // Resolve Latest & Previous Week for WoW Comparison
+    let latestBdIdx = -1;
+    if (isSingleWeek && targetSingleKodeMinggu) {
+      latestBdIdx = filteredWeekNumbers.indexOf(targetSingleKodeMinggu);
+    }
+    if (latestBdIdx < 0) {
+      for (let i = filteredWeekNumbers.length - 1; i >= 0; i--) {
+        const km = filteredWeekNumbers[i];
+        if ((callmadeByWeek[km] || 0) > 0) {
+          latestBdIdx = i;
+          break;
+        }
+      }
+    }
+    if (latestBdIdx < 0 && filteredWeekNumbers.length > 0) {
+      for (let i = filteredWeekNumbers.length - 1; i >= 0; i--) {
+        if (filteredWeekNumbers[i] <= currentIso.kodeMinggu) {
+          latestBdIdx = i;
+          break;
+        }
+      }
+      if (latestBdIdx < 0) latestBdIdx = filteredWeekNumbers.length - 1;
+    }
+    const prevBdIdx = latestBdIdx > 0 ? latestBdIdx - 1 : -1;
+    const latestBdKm = latestBdIdx >= 0 ? filteredWeekNumbers[latestBdIdx] : 0;
+    const prevBdKm = prevBdIdx >= 0 ? filteredWeekNumbers[prevBdIdx] : 0;
+    const latestBdWeekNumber = latestBdKm ? latestBdKm % 100 : 0;
+    const prevBdWeekNumber = prevBdKm ? prevBdKm % 100 : 0;
+
+    const brandBdRows: BrandBdWeeklyRow[] = activeBrands.map((b, idx) => {
+      const byWeek: Record<number, BrandBdWeeklyCell> = {};
+      let sumPct = 0;
+      let sumOrderPct = 0;
+      let activeWkCount = 0;
+
+      filteredWeekNumbers.forEach((km) => {
+        const calls = callmadeByWeek[km] || 0;
+        const item = brandWeekBdMap.get(`${km}_${b.id}`);
+        const bd = Math.round(item?.bd || 0);
+        const orderBd = Math.round(item?.orderBd || 0);
+        const bdPercent = calls > 0 ? Math.min(100, Math.round((bd / calls) * 1000) / 10) : 0;
+        const orderBdPercent =
+          calls > 0 ? Math.min(100, Math.round((orderBd / calls) * 1000) / 10) : 0;
+
+        byWeek[km] = {
+          callmade: calls,
+          bd,
+          bdPercent,
+          orderBd,
+          orderBdPercent,
+        };
+
+        if (calls > 0) {
+          sumPct += bdPercent;
+          sumOrderPct += orderBdPercent;
+          activeWkCount++;
+        }
+      });
+
+      const latestCell = latestBdKm ? byWeek[latestBdKm] : undefined;
+      const prevCell = prevBdKm ? byWeek[prevBdKm] : undefined;
+      const latestBdPercent = latestCell?.bdPercent || 0;
+      const prevBdPercent = prevCell?.bdPercent || 0;
+      const latestBdCount = latestCell?.bd || 0;
+      const prevBdCount = prevCell?.bd || 0;
+
+      return {
+        urutan: b.urutan ?? idx + 1,
+        brandId: b.id,
+        kodeBrand: b.kode,
+        namaBrand: b.nama,
+        kategori: b.kategori,
+        byWeek,
+        avgBdPercent: activeWkCount > 0 ? Math.round((sumPct / activeWkCount) * 10) / 10 : 0,
+        avgOrderBdPercent:
+          activeWkCount > 0 ? Math.round((sumOrderPct / activeWkCount) * 10) / 10 : 0,
+        latestBdPercent,
+        prevBdPercent,
+        wowDeltaPercentPoints: prevBdKm
+          ? Math.round((latestBdPercent - prevBdPercent) * 10) / 10
+          : 0,
+        latestBdCount,
+        prevBdCount,
+        wowDeltaOutlets: prevBdKm ? latestBdCount - prevBdCount : 0,
+      };
+    });
+
+    const consByWeek: Record<number, BrandBdWeeklyCell> = {};
+    let consPctSum = 0;
+    let consOrderPctSum = 0;
+    let consActiveWkCount = 0;
+
+    filteredWeekNumbers.forEach((km) => {
+      const calls = callmadeByWeek[km] || 0;
+      let totBd = 0;
+      let totOrderBd = 0;
+      let sumPctWk = 0;
+      let sumOrderPctWk = 0;
+
+      brandBdRows.forEach((row) => {
+        const c = row.byWeek[km];
+        if (c) {
+          totBd += c.bd;
+          totOrderBd += c.orderBd;
+          sumPctWk += c.bdPercent;
+          sumOrderPctWk += c.orderBdPercent;
+        }
+      });
+
+      const avgWkBdPct = Math.round((sumPctWk / brandCount) * 10) / 10;
+      const avgWkOrderBdPct = Math.round((sumOrderPctWk / brandCount) * 10) / 10;
+
+      consByWeek[km] = {
+        callmade: calls,
+        bd: totBd,
+        bdPercent: avgWkBdPct,
+        orderBd: totOrderBd,
+        orderBdPercent: avgWkOrderBdPct,
+      };
+
+      if (calls > 0) {
+        consPctSum += avgWkBdPct;
+        consOrderPctSum += avgWkOrderBdPct;
+        consActiveWkCount++;
+      }
+    });
+
+    const consLatestCell = latestBdKm ? consByWeek[latestBdKm] : undefined;
+    const consPrevCell = prevBdKm ? consByWeek[prevBdKm] : undefined;
+    const consLatestPct = consLatestCell?.bdPercent || 0;
+    const consPrevPct = consPrevCell?.bdPercent || 0;
+    const consLatestCnt = consLatestCell?.bd || 0;
+    const consPrevCnt = consPrevCell?.bd || 0;
+
+    const brandBdConsolidation: BrandBdWeeklyRow = {
+      urutan: 0,
+      brandId: 'ALL',
+      kodeBrand: 'ALL',
+      namaBrand: `RATA-RATA ${brandCount} BRAND`,
+      kategori: 'ALL',
+      byWeek: consByWeek,
+      avgBdPercent:
+        consActiveWkCount > 0 ? Math.round((consPctSum / consActiveWkCount) * 10) / 10 : 0,
+      avgOrderBdPercent:
+        consActiveWkCount > 0 ? Math.round((consOrderPctSum / consActiveWkCount) * 10) / 10 : 0,
+      latestBdPercent: consLatestPct,
+      prevBdPercent: consPrevPct,
+      wowDeltaPercentPoints: prevBdKm
+        ? Math.round((consLatestPct - consPrevPct) * 10) / 10
+        : 0,
+      latestBdCount: consLatestCnt,
+      prevBdCount: consPrevCnt,
+      wowDeltaOutlets: prevBdKm ? consLatestCnt - consPrevCnt : 0,
+    };
+
     return {
       header: {
         year,
@@ -755,6 +996,14 @@ export class GetNotationReportUseCase {
         callmade: totalCalls,
         rows: brandRows,
         consolidation,
+      },
+      brandBdWeeklyMatrix: {
+        weeks: skuReport.weeks,
+        latestWeekNumber: latestBdWeekNumber,
+        prevWeekNumber: prevBdWeekNumber,
+        callmadeByWeek,
+        rows: brandBdRows,
+        consolidation: brandBdConsolidation,
       },
       skuMatrix: {
         weeks: skuReport.weeks,

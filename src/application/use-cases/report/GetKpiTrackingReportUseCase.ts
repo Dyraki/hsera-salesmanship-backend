@@ -2,6 +2,7 @@ import { IDistrictRepository } from '../../../domain/repositories/IDistrictRepos
 import { ITargetRepository } from '../../../domain/repositories/ITargetRepository';
 import { prisma } from '../../../infrastructure/database/prisma';
 import { Prisma } from '@prisma/client';
+import { authBackendService } from '../../../infrastructure/services/AuthBackendServiceClient';
 import {
   getQuarterWeekRange,
   getQuarterFromWeek,
@@ -31,6 +32,34 @@ export interface KpiParameterMetric {
   achievementPercent: number;
   gap: number;
   status: 'ACHIEVED' | 'ON_TRACK' | 'UNDER_TARGET' | 'CRITICAL';
+  wowDelta?: number;
+  wowGrowthPercent?: number | null;
+  ratioToCallPercent?: number;
+}
+
+export interface KpiDistrictWeekBdCell {
+  actual: number;
+  target: number;
+  achievementPercent: number;
+  bdRatioPercent: number;
+  actualCall: number;
+}
+
+export interface KpiDistrictBdProgressRow {
+  districtId: string;
+  districtKode: string;
+  ouKode: string;
+  salesmanName: string;
+  totalActualBd: number;
+  totalTargetBd: number;
+  achievementPercent: number;
+  avgWeeklyBd: number;
+  bdRatioPercent: number;
+  latestWeekNumber: number;
+  prevWeekNumber: number;
+  wowDelta: number;
+  wowGrowthPercent: number | null;
+  weeks: Record<number, KpiDistrictWeekBdCell>;
 }
 
 export interface KpiWeeklyDataPoint {
@@ -81,6 +110,7 @@ export interface KpiTrackingReportResponse {
     volume: KpiSummaryMetric;
   };
   weeks: KpiWeeklyDataPoint[];
+  districtBdMatrix?: KpiDistrictBdProgressRow[];
 }
 
 function resolveDailyTarget(
@@ -267,20 +297,45 @@ export class GetKpiTrackingReportUseCase {
       actual_volume: number;
     }
 
-    const rawAggs = await prisma.$queryRaw<WeekAggRow[]>`
-      SELECT
-        r.kode_minggu,
-        COALESCE(SUM(r.jumlah_kunjungan), 0)::int as actual_call,
-        COALESCE(SUM(r.total_ec), 0)::int as actual_ec,
-        COALESCE(SUM(r.bd_outlet), 0)::int as actual_bd,
-        COALESCE(SUM(r.total_volume), 0)::float as actual_volume
-      FROM trx_rekap_harian r
-      ${whereClause}
-      GROUP BY r.kode_minggu;
-    `;
+    interface DistWeekAggRow {
+      district_id: string;
+      kode_minggu: number;
+      actual_call: number;
+      actual_bd: number;
+    }
+
+    const [rawAggs, rawDistAggs, karyawanList] = await Promise.all([
+      prisma.$queryRaw<WeekAggRow[]>`
+        SELECT
+          r.kode_minggu,
+          COALESCE(SUM(r.jumlah_kunjungan), 0)::int as actual_call,
+          COALESCE(SUM(r.total_ec), 0)::int as actual_ec,
+          COALESCE(SUM(r.bd_outlet), 0)::int as actual_bd,
+          COALESCE(SUM(r.total_volume), 0)::float as actual_volume
+        FROM trx_rekap_harian r
+        ${whereClause}
+        GROUP BY r.kode_minggu;
+      `,
+      prisma.$queryRaw<DistWeekAggRow[]>`
+        SELECT
+          r.district_id::text as district_id,
+          r.kode_minggu,
+          COALESCE(SUM(r.jumlah_kunjungan), 0)::int as actual_call,
+          COALESCE(SUM(r.bd_outlet), 0)::int as actual_bd
+        FROM trx_rekap_harian r
+        ${whereClause}
+        GROUP BY r.district_id, r.kode_minggu;
+      `,
+      authBackendService.getKaryawanList(input.token),
+    ]);
 
     const realMap = new Map<number, WeekAggRow>();
     rawAggs.forEach((r) => realMap.set(r.kode_minggu, r));
+
+    const distRealMap = new Map<string, DistWeekAggRow>();
+    rawDistAggs.forEach((r) => distRealMap.set(`${r.district_id}_${r.kode_minggu}`, r));
+    const karyawanMap = new Map(karyawanList.map((k) => [k.id, k]));
+    const distWeekTargetBd = new Map<string, number>();
 
     // 4. Calculate Weekly Data Points & Targets
     let grandRealKunjungan = 0;
@@ -321,6 +376,9 @@ export class GetKpiTrackingReportUseCase {
           weekTargetEc += tEc;
           weekTargetBd += tBd;
           weekTargetVol += tVol;
+
+          const dwKey = `${dist.id}_${km}`;
+          distWeekTargetBd.set(dwKey, (distWeekTargetBd.get(dwKey) || 0) + tBd);
         }
       }
 
@@ -372,6 +430,117 @@ export class GetKpiTrackingReportUseCase {
       };
     });
 
+    // 4.1 Annotate Week-over-Week (WoW) delta and ratioToCallPercent
+    const attachWow = (
+      curr: KpiParameterMetric,
+      prevReal: number | null,
+      currCall: number
+    ) => {
+      if (currCall > 0) {
+        curr.ratioToCallPercent = Math.round((curr.realisasi / currCall) * 1000) / 10;
+      } else {
+        curr.ratioToCallPercent = 0;
+      }
+      if (prevReal !== null) {
+        const delta = Math.round((curr.realisasi - prevReal) * 10) / 10;
+        curr.wowDelta = delta;
+        curr.wowGrowthPercent =
+          prevReal > 0 ? Math.round(((curr.realisasi - prevReal) / prevReal) * 1000) / 10 : null;
+      }
+    };
+
+    weeks.forEach((w, idx) => {
+      const prevW = idx > 0 ? weeks[idx - 1] : null;
+      const calls = w.kunjungan.realisasi;
+      attachWow(w.kunjungan, prevW ? prevW.kunjungan.realisasi : null, calls);
+      attachWow(w.ec, prevW ? prevW.ec.realisasi : null, calls);
+      attachWow(w.bd, prevW ? prevW.bd.realisasi : null, calls);
+      attachWow(w.volume, prevW ? prevW.volume.realisasi : null, calls);
+      attachWow(w.volumeKarton, prevW ? prevW.volumeKarton.realisasi : null, calls);
+    });
+
+    // 4.2 Build District BD Progress Matrix
+    let latestEffectiveIdx = weeks.reduce((acc, w, idx) => {
+      if (w.kodeMinggu <= currentIso.kodeMinggu || w.bd.realisasi > 0 || w.kunjungan.realisasi > 0) {
+        return idx;
+      }
+      return acc;
+    }, -1);
+    if (latestEffectiveIdx < 0 && weeks.length > 0) {
+      latestEffectiveIdx = weeks.length - 1;
+    }
+    const prevEffectiveIdx = latestEffectiveIdx > 0 ? latestEffectiveIdx - 1 : -1;
+    const latestWeekNum = latestEffectiveIdx >= 0 ? weeks[latestEffectiveIdx].weekNumber : 0;
+    const prevWeekNum = prevEffectiveIdx >= 0 ? weeks[prevEffectiveIdx].weekNumber : 0;
+
+    const sortedDistricts = [...targetDistricts].sort((a, b) => {
+      const ouCmp = a.ouKode.localeCompare(b.ouKode);
+      if (ouCmp !== 0) return ouCmp;
+      return a.kode.localeCompare(b.kode, undefined, { numeric: true });
+    });
+
+    const districtBdMatrix: KpiDistrictBdProgressRow[] = sortedDistricts.map((dist) => {
+      const weeksMap: Record<number, KpiDistrictWeekBdCell> = {};
+      let totalActualBd = 0;
+      let totalTargetBd = 0;
+      let totalCallsDist = 0;
+      let activeWeeksCount = 0;
+
+      filteredWeekNumbers.forEach((km) => {
+        const row = distRealMap.get(`${dist.id}_${km}`);
+        const actual = row ? Number(row.actual_bd) || 0 : 0;
+        const actualCall = row ? Number(row.actual_call) || 0 : 0;
+        const target = Math.round(distWeekTargetBd.get(`${dist.id}_${km}`) || 0);
+        const achievementPercent = target > 0 ? Math.round((actual / target) * 1000) / 10 : 0;
+        const bdRatioPercent = actualCall > 0 ? Math.round((actual / actualCall) * 1000) / 10 : 0;
+
+        weeksMap[km] = {
+          actual,
+          target,
+          achievementPercent,
+          bdRatioPercent,
+          actualCall,
+        };
+
+        totalActualBd += actual;
+        totalTargetBd += target;
+        totalCallsDist += actualCall;
+        if (actual > 0 || actualCall > 0) activeWeeksCount++;
+      });
+
+      const latestKm = latestEffectiveIdx >= 0 ? filteredWeekNumbers[latestEffectiveIdx] : 0;
+      const prevKm = prevEffectiveIdx >= 0 ? filteredWeekNumbers[prevEffectiveIdx] : 0;
+      const latestActual = latestKm ? weeksMap[latestKm]?.actual || 0 : 0;
+      const prevActual = prevKm ? weeksMap[prevKm]?.actual || 0 : 0;
+      const wowDelta = prevKm ? latestActual - prevActual : 0;
+      const wowGrowthPercent =
+        prevKm && prevActual > 0
+          ? Math.round(((latestActual - prevActual) / prevActual) * 1000) / 10
+          : null;
+
+      const emp = karyawanMap.get(dist.karyawanId);
+
+      return {
+        districtId: dist.id,
+        districtKode: dist.kode,
+        ouKode: dist.ouKode,
+        salesmanName: emp?.namaLengkap || dist.karyawanName || dist.karyawanId,
+        totalActualBd,
+        totalTargetBd,
+        achievementPercent:
+          totalTargetBd > 0 ? Math.round((totalActualBd / totalTargetBd) * 1000) / 10 : 0,
+        avgWeeklyBd:
+          activeWeeksCount > 0 ? Math.round((totalActualBd / activeWeeksCount) * 10) / 10 : 0,
+        bdRatioPercent:
+          totalCallsDist > 0 ? Math.round((totalActualBd / totalCallsDist) * 1000) / 10 : 0,
+        latestWeekNumber: latestWeekNum,
+        prevWeekNumber: prevWeekNum,
+        wowDelta,
+        wowGrowthPercent,
+        weeks: weeksMap,
+      };
+    });
+
     // 5. Build Summary Metrics
     const summary = {
       kunjungan: buildSummaryMetric(grandRealKunjungan, grandTargetKunjungan, kunjunganWeeks),
@@ -395,6 +564,7 @@ export class GetKpiTrackingReportUseCase {
       },
       summary,
       weeks,
+      districtBdMatrix,
     };
   }
 }

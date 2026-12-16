@@ -9,6 +9,7 @@ import { GetAvailableWeeksUseCase } from '../../application/use-cases/report/Get
 import { GetSkuSalesReportUseCase } from '../../application/use-cases/report/GetSkuSalesReportUseCase';
 import { GetKpiTrackingReportUseCase } from '../../application/use-cases/report/GetKpiTrackingReportUseCase';
 import { GetNotationReportUseCase } from '../../application/use-cases/report/GetNotationReportUseCase';
+import { GetMonthReportUseCase, MonthComparisonMode } from '../../application/use-cases/report/GetMonthReportUseCase';
 import { authBackendService } from '../../infrastructure/services/AuthBackendServiceClient';
 
 const rekapRepo = new PrismaRekapHarianRepository();
@@ -45,6 +46,38 @@ const getNotationReportUC = new GetNotationReportUseCase(
   districtRepo,
   brandRepo
 );
+
+const getMonthReportUC = new GetMonthReportUseCase(
+  districtRepo,
+  targetRepo,
+  brandRepo
+);
+
+async function resolveOuScope(
+  user: NonNullable<Request['user']>,
+  ouKode?: unknown
+): Promise<{ targetOu?: string; ouKodeIn?: string[] }> {
+  let targetOu: string | undefined = ouKode && ouKode !== 'all' ? String(ouKode) : undefined;
+  let ouKodeIn: string[] | undefined = undefined;
+
+  if (!user.scope.isSuperAdmin) {
+    const allowedOus = await authBackendService.getOperationUnits(user.token);
+    if (allowedOus.length > 0) {
+      ouKodeIn = allowedOus.map((u: any) => u.kode);
+    }
+    if (targetOu) {
+      const selectedOu = allowedOus.find((u: any) => u.kode === targetOu);
+      if (selectedOu) {
+        const descendantKodes = getDescendantKodes(selectedOu.id, allowedOus);
+        if (descendantKodes.length > 0) {
+          ouKodeIn = [selectedOu.kode, ...descendantKodes];
+          targetOu = undefined;
+        }
+      }
+    }
+  }
+  return { targetOu, ouKodeIn };
+}
 
 function getDescendantKodes(unitId: string, allUnits: any[]): string[] {
   const result: string[] = [];
@@ -285,6 +318,48 @@ export class ReportController {
         districtId: districtId ? String(districtId) : undefined,
         brandId: brandId ? String(brandId) : undefined,
         statusRekap: statusRekap ? String(statusRekap) : undefined,
+        token: user.token,
+      });
+
+      res.json({
+        success: true,
+        data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getMonthReport(req: Request, res: Response, next: NextFunction) {
+    try {
+      const {
+        year,
+        month,
+        cutoffDay,
+        comparisonMode,
+        ouKode,
+        districtId,
+        brandId,
+      } = req.query;
+      const user = req.user!;
+      const { targetOu, ouKodeIn } = await resolveOuScope(user, ouKode);
+
+      const parsedMode: MonthComparisonMode | undefined =
+        comparisonMode === 'FULL_MONTH'
+          ? 'FULL_MONTH'
+          : comparisonMode === 'SAME_DAY'
+            ? 'SAME_DAY'
+            : undefined;
+
+      const result = await getMonthReportUC.execute({
+        year: year ? Number(year) : undefined,
+        month: month ? Number(month) : undefined,
+        cutoffDay: cutoffDay ? Number(cutoffDay) : undefined,
+        comparisonMode: parsedMode,
+        ouKode: targetOu,
+        ouKodeIn,
+        districtId: districtId ? String(districtId) : undefined,
+        brandId: brandId ? String(brandId) : undefined,
         token: user.token,
       });
 
