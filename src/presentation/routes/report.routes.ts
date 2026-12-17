@@ -27,6 +27,12 @@ router.get(
 );
 
 router.get(
+  '/sku-sales/export',
+  AclMiddleware(SYSTEM_MENU_IDS.REPORT_SKU, 1),
+  ReportController.exportSkuSalesDetail
+);
+
+router.get(
   '/kpi-tracking',
   AclMiddleware(SYSTEM_MENU_IDS.REPORT_KPI, 1),
   ReportController.getKpiReport

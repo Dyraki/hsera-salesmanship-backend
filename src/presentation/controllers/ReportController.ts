@@ -7,6 +7,7 @@ import { PrismaKunciMingguRepository } from '../../infrastructure/database/repos
 import { GetWeeklyDistrictReportUseCase } from '../../application/use-cases/report/GetWeeklyDistrictReportUseCase';
 import { GetAvailableWeeksUseCase } from '../../application/use-cases/report/GetAvailableWeeksUseCase';
 import { GetSkuSalesReportUseCase } from '../../application/use-cases/report/GetSkuSalesReportUseCase';
+import { ExportSkuSalesDetailUseCase } from '../../application/use-cases/report/ExportSkuSalesDetailUseCase';
 import { GetKpiTrackingReportUseCase } from '../../application/use-cases/report/GetKpiTrackingReportUseCase';
 import { GetNotationReportUseCase } from '../../application/use-cases/report/GetNotationReportUseCase';
 import { GetMonthReportUseCase, MonthComparisonMode } from '../../application/use-cases/report/GetMonthReportUseCase';
@@ -34,6 +35,8 @@ const getSkuSalesReportUC = new GetSkuSalesReportUseCase(
   districtRepo,
   targetRepo
 );
+
+const exportSkuSalesDetailUC = new ExportSkuSalesDetailUseCase(districtRepo);
 
 const getKpiTrackingReportUC = new GetKpiTrackingReportUseCase(
   districtRepo,
@@ -219,6 +222,30 @@ export class ReportController {
         ouKodeIn,
         districtId: districtId ? String(districtId) : undefined,
         statusRekap: statusRekap ? String(statusRekap) : undefined,
+        token: user.token,
+      });
+
+      res.json({
+        success: true,
+        data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async exportSkuSalesDetail(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { startDate, endDate, ouKode, districtId } = req.query;
+      const user = req.user!;
+      const { targetOu, ouKodeIn } = await resolveOuScope(user, ouKode);
+
+      const result = await exportSkuSalesDetailUC.execute({
+        startDate: startDate ? String(startDate) : undefined,
+        endDate: endDate ? String(endDate) : undefined,
+        ouKode: targetOu,
+        ouKodeIn,
+        districtId: districtId ? String(districtId) : undefined,
         token: user.token,
       });
 

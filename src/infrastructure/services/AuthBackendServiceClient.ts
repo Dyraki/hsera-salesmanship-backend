@@ -4,6 +4,7 @@ export interface KaryawanRef {
   id: string;
   namaLengkap: string;
   nik?: string;
+  nip?: string;
   employeeNumber?: string;
   jabatan?: string;
   ouKode?: string;
@@ -30,18 +31,23 @@ export class AuthBackendServiceClient {
     this.baseUrl = process.env.AUTH_BACKEND_URL || 'http://localhost:5002';
   }
 
-  async getKaryawanList(token?: string): Promise<KaryawanRef[]> {
+  async getKaryawanList(
+    token?: string,
+    options?: { includeInactive?: boolean }
+  ): Promise<KaryawanRef[]> {
     try {
       const headers = token ? { Authorization: token.startsWith('Bearer ') ? token : `Bearer ${token}` } : {};
+      const limit = options?.includeInactive ? 1000 : 500;
+      const statusQuery = options?.includeInactive ? '' : '&status=true';
       let res;
       try {
-        res = await axios.get(`${this.baseUrl}/api/karyawan/lookup?limit=500&status=true`, {
+        res = await axios.get(`${this.baseUrl}/api/karyawan/lookup?limit=${limit}${statusQuery}`, {
           headers,
           timeout: 5000,
         });
       } catch (e: any) {
         if (e.response && (e.response.status === 404 || e.response.status === 403)) {
-          res = await axios.get(`${this.baseUrl}/api/karyawan?limit=500`, {
+          res = await axios.get(`${this.baseUrl}/api/karyawan?limit=${limit}`, {
             headers,
             timeout: 5000,
           });
@@ -58,6 +64,7 @@ export class AuthBackendServiceClient {
         id: k.id,
         namaLengkap: k.legalName || k.namaLengkap || k.nama || k.name || '',
         nik: k.nik,
+        nip: k.employeeNumber || '',
         employeeNumber: k.employeeNumber || k.nik || '',
         jabatan: k.jabatan?.nama || k.jabatan || '',
         ouKode: k.operationUnit?.code || k.operationUnit?.kode || k.ouKode,
