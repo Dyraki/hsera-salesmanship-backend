@@ -69,6 +69,9 @@ export interface EffectiveDayGapSummary {
   currManDays: number;
   prevManDays: number;
   gapManDays: number;
+  currAvgPerManDay: number;
+  prevAvgPerManDay: number;
+  manDayGrowthPercent: number | null;
   currCalendarWorkdays: number;
   prevCalendarWorkdays: number;
   totalCurrVolume: number;
@@ -259,6 +262,7 @@ export interface MonthReportResponse {
     districtKode?: string;
     brandId?: string;
     selectedBrand?: BrandDropdownOption;
+    hasVolumeTarget: boolean;
     activeDistrictsCount: number;
     packPerKarton: number;
     availableMonths: MonthAvailableOption[];
@@ -667,8 +671,9 @@ export class GetMonthReportUseCase {
 
     interface RawSelectedBrandDist {
       district_id: string;
-      bucket: 'CURR_MTD' | 'PREV_COMP' | 'PREV_FULL';
+      bucket: 'CURR_MTD' | 'PREV_COMP';
       buy_volume: number;
+      order_bd: number;
     }
 
     const [
@@ -798,13 +803,14 @@ export class GetMonthReportUseCase {
             SELECT
               r.district_id::text AS district_id,
               'CURR_MTD' AS bucket,
-              COALESCE(SUM(n.nilai), 0)::float AS buy_volume
+              COALESCE(SUM(CASE WHEN UPPER(notasi.kode) = 'BUY' THEN n.nilai ELSE 0 END), 0)::float AS buy_volume,
+              COALESCE(SUM(CASE WHEN UPPER(notasi.kode) IN ('SK', 'OOS', 'SB') THEN n.nilai ELSE 0 END), 0)::float AS order_bd
             FROM trx_rekap_harian_nilai n
             JOIN trx_rekap_harian r ON r.id = n.rekap_id
             JOIN mst_notasi notasi ON notasi.id = n.notasi_id
             ${baseWhereSql}
               AND n.brand_id = ${selectedBrandId}::uuid
-              AND UPPER(notasi.kode) = 'BUY'
+              AND UPPER(notasi.kode) IN ('BUY', 'SK', 'OOS', 'SB')
               AND r.tgl_kunjungan >= ${currStartStr}::date
               AND r.tgl_kunjungan <= ${currMtdEndStr}::date
             GROUP BY r.district_id
@@ -814,13 +820,14 @@ export class GetMonthReportUseCase {
             SELECT
               r.district_id::text AS district_id,
               'PREV_COMP' AS bucket,
-              COALESCE(SUM(n.nilai), 0)::float AS buy_volume
+              COALESCE(SUM(CASE WHEN UPPER(notasi.kode) = 'BUY' THEN n.nilai ELSE 0 END), 0)::float AS buy_volume,
+              COALESCE(SUM(CASE WHEN UPPER(notasi.kode) IN ('SK', 'OOS', 'SB') THEN n.nilai ELSE 0 END), 0)::float AS order_bd
             FROM trx_rekap_harian_nilai n
             JOIN trx_rekap_harian r ON r.id = n.rekap_id
             JOIN mst_notasi notasi ON notasi.id = n.notasi_id
             ${baseWhereSql}
               AND n.brand_id = ${selectedBrandId}::uuid
-              AND UPPER(notasi.kode) = 'BUY'
+              AND UPPER(notasi.kode) IN ('BUY', 'SK', 'OOS', 'SB')
               AND r.tgl_kunjungan >= ${prevStartStr}::date
               AND r.tgl_kunjungan <= ${prevCompEndStr}::date
             GROUP BY r.district_id
@@ -960,10 +967,13 @@ export class GetMonthReportUseCase {
       distBucketMap.set(`${row.district_id}_${row.bucket}`, row);
     });
 
-    const selectedBrandDistMap = new Map<string, number>();
+    const selectedBrandDistMap = new Map<string, { volume: number; orderBd: number }>();
     if (selectedBrandId) {
       rawSelectedBrandDists.forEach((row) => {
-        selectedBrandDistMap.set(`${row.district_id}_${row.bucket}`, Number(row.buy_volume) || 0);
+        selectedBrandDistMap.set(`${row.district_id}_${row.bucket}`, {
+          volume: Number(row.buy_volume) || 0,
+          orderBd: Number(row.order_bd) || 0,
+        });
       });
     }
 
@@ -976,6 +986,8 @@ export class GetMonthReportUseCase {
         normalDays: number;
         prevNormalDays: number;
         noVisitDays: number;
+        currBrandOrderBd: number;
+        prevBrandOrderBd: number;
         curr: MonthDailyCurveValues;
         prev: MonthDailyCurveValues;
         targetMtd: MonthDailyCurveValues;
@@ -992,19 +1004,21 @@ export class GetMonthReportUseCase {
       const tMtd = districtTargetMtd.get(dist.id) || { kunjungan: 0, ec: 0, bd: 0, volume: 0 };
       const tFull = districtTargetFull.get(dist.id) || { kunjungan: 0, ec: 0, bd: 0, volume: 0 };
 
+      const selCurr = selectedBrandDistMap.get(`${dist.id}_CURR_MTD`);
+      const selPrev = selectedBrandDistMap.get(`${dist.id}_PREV_COMP`);
+
       const cCall = curr?.calls || 0;
       const cEc = curr?.ec || 0;
       const cBd = curr?.bd || 0;
-      const cVol = selectedBrandId
-        ? selectedBrandDistMap.get(`${dist.id}_CURR_MTD`) || 0
-        : curr?.volume || 0;
+      const cVol = selectedBrandId ? selCurr?.volume || 0 : curr?.volume || 0;
 
       const pCall = prev?.calls || 0;
       const pEc = prev?.ec || 0;
       const pBd = prev?.bd || 0;
-      const pVol = selectedBrandId
-        ? selectedBrandDistMap.get(`${dist.id}_PREV_COMP`) || 0
-        : prev?.volume || 0;
+      const pVol = selectedBrandId ? selPrev?.volume || 0 : prev?.volume || 0;
+
+      const cBrandOrderBd = selCurr?.orderBd || 0;
+      const pBrandOrderBd = selPrev?.orderBd || 0;
 
       const cEffDays = curr?.normal_days || 0;
       const pEffDays = prev?.normal_days || 0;
@@ -1014,11 +1028,14 @@ export class GetMonthReportUseCase {
       const cAvgPerEff = cEffDays > 0 ? Math.round((cVol / cEffDays) * 10) / 10 : 0;
       const pAvgPerEff = pEffDays > 0 ? Math.round((pVol / pEffDays) * 10) / 10 : 0;
 
+      const effVolTargetMtd = selectedBrandId ? 0 : tMtd.volume;
+      const effVolTargetFull = selectedBrandId ? 0 : tFull.volume;
+
       const volumeMetric = buildMetricComparison(
         cVol,
         pVol,
-        tMtd.volume,
-        tFull.volume,
+        effVolTargetMtd,
+        effVolTargetFull,
         workdaysElapsed,
         workdaysRemaining
       );
@@ -1034,6 +1051,8 @@ export class GetMonthReportUseCase {
           normalDays: 0,
           prevNormalDays: 0,
           noVisitDays: 0,
+          currBrandOrderBd: 0,
+          prevBrandOrderBd: 0,
           curr: { kunjungan: 0, ec: 0, bd: 0, volume: 0 },
           prev: { kunjungan: 0, ec: 0, bd: 0, volume: 0 },
           targetMtd: { kunjungan: 0, ec: 0, bd: 0, volume: 0 },
@@ -1045,6 +1064,8 @@ export class GetMonthReportUseCase {
       ouAcc.normalDays += cEffDays;
       ouAcc.prevNormalDays += pEffDays;
       ouAcc.noVisitDays += curr?.no_visit_days || 0;
+      ouAcc.currBrandOrderBd += cBrandOrderBd;
+      ouAcc.prevBrandOrderBd += pBrandOrderBd;
       ouAcc.curr.kunjungan += cCall;
       ouAcc.curr.ec += cEc;
       ouAcc.curr.bd += cBd;
@@ -1056,11 +1077,14 @@ export class GetMonthReportUseCase {
       ouAcc.targetMtd.kunjungan += tMtd.kunjungan;
       ouAcc.targetMtd.ec += tMtd.ec;
       ouAcc.targetMtd.bd += tMtd.bd;
-      ouAcc.targetMtd.volume += tMtd.volume;
+      ouAcc.targetMtd.volume += effVolTargetMtd;
       ouAcc.targetFull.kunjungan += tFull.kunjungan;
       ouAcc.targetFull.ec += tFull.ec;
       ouAcc.targetFull.bd += tFull.bd;
-      ouAcc.targetFull.volume += tFull.volume;
+      ouAcc.targetFull.volume += effVolTargetFull;
+
+      const cDropDenom = selectedBrandId ? cBrandOrderBd : cEc;
+      const pDropDenom = selectedBrandId ? pBrandOrderBd : pEc;
 
       return {
         districtId: dist.id,
@@ -1084,10 +1108,10 @@ export class GetMonthReportUseCase {
         volumeKartonMtd: Math.round((cVol / PACK_PER_KARTON) * 100) / 100,
         strikeRate: cCall > 0 ? Math.round((cEc / cCall) * 1000) / 10 : 0,
         prevStrikeRate: pCall > 0 ? Math.round((pEc / pCall) * 1000) / 10 : 0,
-        dropSize: cEc > 0 ? Math.round((cVol / cEc) * 10) / 10 : 0,
-        prevDropSize: pEc > 0 ? Math.round((pVol / pEc) * 10) / 10 : 0,
+        dropSize: cDropDenom > 0 ? Math.round((cVol / cDropDenom) * 10) / 10 : 0,
+        prevDropSize: pDropDenom > 0 ? Math.round((pVol / pDropDenom) * 10) / 10 : 0,
         bdRatio: cCall > 0 ? Math.round((cBd / cCall) * 1000) / 10 : 0,
-        pacingStatus: getPacingStatus(volumeMetric.projectedAchievementPercent, tFull.volume),
+        pacingStatus: getPacingStatus(volumeMetric.projectedAchievementPercent, effVolTargetFull),
       };
     });
 
@@ -1110,6 +1134,9 @@ export class GetMonthReportUseCase {
           ou.normalDays > 0 ? Math.round((ou.curr.volume / ou.normalDays) * 10) / 10 : 0;
         const pAvgPerEff =
           ou.prevNormalDays > 0 ? Math.round((ou.prev.volume / ou.prevNormalDays) * 10) / 10 : 0;
+
+        const cDropDenom = selectedBrandId ? ou.currBrandOrderBd : ou.curr.ec;
+        const pDropDenom = selectedBrandId ? ou.prevBrandOrderBd : ou.prev.ec;
 
         return {
           ouKode: ou.ouKode,
@@ -1152,8 +1179,8 @@ export class GetMonthReportUseCase {
             ou.curr.kunjungan > 0 ? Math.round((ou.curr.ec / ou.curr.kunjungan) * 1000) / 10 : 0,
           prevStrikeRate:
             ou.prev.kunjungan > 0 ? Math.round((ou.prev.ec / ou.prev.kunjungan) * 1000) / 10 : 0,
-          dropSize: ou.curr.ec > 0 ? Math.round((ou.curr.volume / ou.curr.ec) * 10) / 10 : 0,
-          prevDropSize: ou.prev.ec > 0 ? Math.round((ou.prev.volume / ou.prev.ec) * 10) / 10 : 0,
+          dropSize: cDropDenom > 0 ? Math.round((ou.curr.volume / cDropDenom) * 10) / 10 : 0,
+          prevDropSize: pDropDenom > 0 ? Math.round((ou.prev.volume / pDropDenom) * 10) / 10 : 0,
           bdRatio:
             ou.curr.kunjungan > 0 ? Math.round((ou.curr.bd / ou.curr.kunjungan) * 1000) / 10 : 0,
           pacingStatus: getPacingStatus(volMetric.projectedAchievementPercent, ou.targetFull.volume),
@@ -1161,16 +1188,28 @@ export class GetMonthReportUseCase {
       })
       .sort((a, b) => b.volume.realisasiMtd - a.volume.realisasiMtd);
 
-    // 8. Effective Workday Gap Summary
+    // 8. Effective Workday Gap Summary (exact algebraic decomposition)
     const currEffectiveDays = currVisitDaysSet.size;
     const prevEffectiveDays = prevVisitDaysSet.size;
     const gapEffectiveDays = currEffectiveDays - prevEffectiveDays;
+    const totalCurrVolumeRounded = Math.round(totalCurrMtd.volume);
+    const totalPrevVolumeRounded = Math.round(totalPrevComp.volume);
+    const totalGapVolume = totalCurrVolumeRounded - totalPrevVolumeRounded;
+
+    const rawPrevAvgPerEff = prevEffectiveDays > 0 ? totalPrevComp.volume / prevEffectiveDays : 0;
     const currAvgPerEff =
       currEffectiveDays > 0 ? Math.round((totalCurrMtd.volume / currEffectiveDays) * 10) / 10 : 0;
-    const prevAvgPerEff =
-      prevEffectiveDays > 0 ? Math.round((totalPrevComp.volume / prevEffectiveDays) * 10) / 10 : 0;
+    const prevAvgPerEff = Math.round(rawPrevAvgPerEff * 10) / 10;
+
+    const currAvgPerManDay =
+      totalCurrManDays > 0 ? Math.round((totalCurrMtd.volume / totalCurrManDays) * 10) / 10 : 0;
+    const prevAvgPerManDay =
+      totalPrevManDays > 0 ? Math.round((totalPrevComp.volume / totalPrevManDays) * 10) / 10 : 0;
+
     const totalGrowthPercent = computeGrowthPercent(totalCurrMtd.volume, totalPrevComp.volume);
     const effectiveDailyGrowthPercent = computeGrowthPercent(currAvgPerEff, prevAvgPerEff);
+    const estimatedDayGapImpact = Math.round(gapEffectiveDays * rawPrevAvgPerEff);
+    const performanceDeltaPack = totalGapVolume - estimatedDayGapImpact;
 
     const effectiveDayGap: EffectiveDayGapSummary = {
       currEffectiveDays,
@@ -1179,11 +1218,14 @@ export class GetMonthReportUseCase {
       currManDays: totalCurrManDays,
       prevManDays: totalPrevManDays,
       gapManDays: totalCurrManDays - totalPrevManDays,
+      currAvgPerManDay,
+      prevAvgPerManDay,
+      manDayGrowthPercent: computeGrowthPercent(currAvgPerManDay, prevAvgPerManDay),
       currCalendarWorkdays: workdaysElapsed,
       prevCalendarWorkdays: prevWorkdaysComparable,
-      totalCurrVolume: Math.round(totalCurrMtd.volume),
-      totalPrevVolume: Math.round(totalPrevComp.volume),
-      totalGapVolume: Math.round(totalCurrMtd.volume - totalPrevComp.volume),
+      totalCurrVolume: totalCurrVolumeRounded,
+      totalPrevVolume: totalPrevVolumeRounded,
+      totalGapVolume,
       totalGrowthPercent,
       currAvgPerEffectiveDay: currAvgPerEff,
       prevAvgPerEffectiveDay: prevAvgPerEff,
@@ -1193,8 +1235,8 @@ export class GetMonthReportUseCase {
         effectiveDailyGrowthPercent !== null && totalGrowthPercent !== null
           ? Math.round((effectiveDailyGrowthPercent - totalGrowthPercent) * 10) / 10
           : null,
-      estimatedDayGapImpact: Math.round(gapEffectiveDays * prevAvgPerEff),
-      performanceDeltaPack: Math.round(totalCurrMtd.volume - currEffectiveDays * prevAvgPerEff),
+      estimatedDayGapImpact,
+      performanceDeltaPack,
     };
 
     // 9. Build Brand Daily Matrix (15 Brands x Days 1..cutoffDay)
@@ -1264,16 +1306,23 @@ export class GetMonthReportUseCase {
       };
     });
 
-    let emittedCurrVol = 0;
-    let emittedPrevVol = 0;
-    let emittedCurrOrderBd = 0;
-    let emittedPrevOrderBd = 0;
-    let emittedCurrPotentialBd = 0;
-    let emittedCurrBd = 0;
+    let emittedCurrVolRaw = 0;
+    let emittedPrevVolRaw = 0;
+    let emittedCurrOrderBdRaw = 0;
+    let emittedPrevOrderBdRaw = 0;
+    let emittedCurrPotentialBdRaw = 0;
+    let emittedCurrBdRaw = 0;
 
     const brandRows: MonthBrandDailyRow[] = brandsToEmit.map((b, idx) => {
       const cTot = brandCurrTotals.get(b.id) || { vol: 0, orderBd: 0, potentialBd: 0, bd: 0 };
       const pTot = brandPrevTotals.get(b.id) || { vol: 0, orderBd: 0 };
+
+      emittedCurrVolRaw += cTot.vol;
+      emittedPrevVolRaw += pTot.vol;
+      emittedCurrOrderBdRaw += cTot.orderBd;
+      emittedPrevOrderBdRaw += pTot.orderBd;
+      emittedCurrPotentialBdRaw += cTot.potentialBd;
+      emittedCurrBdRaw += cTot.bd;
 
       const currVol = Math.round(cTot.vol);
       const prevVol = Math.round(pTot.vol);
@@ -1281,13 +1330,6 @@ export class GetMonthReportUseCase {
       const prevOrderBd = Math.round(pTot.orderBd);
       const currPotentialBd = Math.round(cTot.potentialBd);
       const currBd = Math.round(cTot.bd);
-
-      emittedCurrVol += currVol;
-      emittedPrevVol += prevVol;
-      emittedCurrOrderBd += currOrderBd;
-      emittedPrevOrderBd += prevOrderBd;
-      emittedCurrPotentialBd += currPotentialBd;
-      emittedCurrBd += currBd;
 
       const sharePercent =
         allBrandsCurrVolTotal > 0
@@ -1453,6 +1495,13 @@ export class GetMonthReportUseCase {
       .sort((a, b) => b.currVolume - a.currVolume);
 
     // 10. Quality Ratios
+    const emittedCurrVol = Math.round(emittedCurrVolRaw);
+    const emittedPrevVol = Math.round(emittedPrevVolRaw);
+    const emittedCurrOrderBd = Math.round(emittedCurrOrderBdRaw);
+    const emittedPrevOrderBd = Math.round(emittedPrevOrderBdRaw);
+    const emittedCurrPotentialBd = Math.round(emittedCurrPotentialBdRaw);
+    const emittedCurrBd = Math.round(emittedCurrBdRaw);
+
     const currStrikeRate =
       totalCurrMtd.kunjungan > 0
         ? Math.round((totalCurrMtd.ec / totalCurrMtd.kunjungan) * 1000) / 10
@@ -1461,10 +1510,16 @@ export class GetMonthReportUseCase {
       totalPrevComp.kunjungan > 0
         ? Math.round((totalPrevComp.ec / totalPrevComp.kunjungan) * 1000) / 10
         : 0;
+    const qualityCurrDropDenom = selectedBrandId ? emittedCurrOrderBdRaw : totalCurrMtd.ec;
+    const qualityPrevDropDenom = selectedBrandId ? emittedPrevOrderBdRaw : totalPrevComp.ec;
     const currDropSize =
-      totalCurrMtd.ec > 0 ? Math.round((totalCurrMtd.volume / totalCurrMtd.ec) * 10) / 10 : 0;
+      qualityCurrDropDenom > 0
+        ? Math.round((totalCurrMtd.volume / qualityCurrDropDenom) * 10) / 10
+        : 0;
     const prevDropSize =
-      totalPrevComp.ec > 0 ? Math.round((totalPrevComp.volume / totalPrevComp.ec) * 10) / 10 : 0;
+      qualityPrevDropDenom > 0
+        ? Math.round((totalPrevComp.volume / qualityPrevDropDenom) * 10) / 10
+        : 0;
     const currBdRatio =
       totalCurrMtd.kunjungan > 0
         ? Math.round((totalCurrMtd.bd / totalCurrMtd.kunjungan) * 1000) / 10
@@ -1473,6 +1528,9 @@ export class GetMonthReportUseCase {
       totalPrevComp.kunjungan > 0
         ? Math.round((totalPrevComp.bd / totalPrevComp.kunjungan) * 1000) / 10
         : 0;
+
+    const summaryVolTargetMtd = selectedBrandId ? 0 : totalTargetMtd.volume;
+    const summaryVolTargetFull = selectedBrandId ? 0 : totalTargetFull.volume;
 
     return {
       header: {
@@ -1500,6 +1558,7 @@ export class GetMonthReportUseCase {
         districtKode: selectedDistrictKode,
         brandId: selectedBrandId,
         selectedBrand: selectedBrandObj,
+        hasVolumeTarget: !selectedBrandId,
         activeDistrictsCount: targetDistricts.length,
         packPerKarton: PACK_PER_KARTON,
         availableMonths,
@@ -1537,8 +1596,8 @@ export class GetMonthReportUseCase {
           totalCurrMtd.volume,
           totalPrevComp.volume,
           totalPrevFull.volume,
-          totalTargetMtd.volume,
-          totalTargetFull.volume,
+          summaryVolTargetMtd,
+          summaryVolTargetFull,
           workdaysElapsed,
           workdaysRemaining
         ),
@@ -1546,8 +1605,8 @@ export class GetMonthReportUseCase {
           totalCurrMtd.volume / PACK_PER_KARTON,
           totalPrevComp.volume / PACK_PER_KARTON,
           totalPrevFull.volume / PACK_PER_KARTON,
-          totalTargetMtd.volume / PACK_PER_KARTON,
-          totalTargetFull.volume / PACK_PER_KARTON,
+          summaryVolTargetMtd / PACK_PER_KARTON,
+          summaryVolTargetFull / PACK_PER_KARTON,
           workdaysElapsed,
           workdaysRemaining,
           2

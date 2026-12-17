@@ -401,11 +401,18 @@ describe('Weekly District Report API Tests', () => {
       expect(Array.isArray(data.header.availableMonths)).toBe(true);
       expect(Array.isArray(data.header.availableBrands)).toBe(true);
 
+      expect(data.header.hasVolumeTarget).toBe(true);
       expect(data.summary).toHaveProperty('effectiveDayGap');
       expect(data.summary.effectiveDayGap).toHaveProperty('currEffectiveDays');
       expect(data.summary.effectiveDayGap).toHaveProperty('prevEffectiveDays');
       expect(data.summary.effectiveDayGap).toHaveProperty('gapEffectiveDays');
       expect(data.summary.effectiveDayGap).toHaveProperty('effectiveDailyGrowthPercent');
+      expect(data.summary.effectiveDayGap).toHaveProperty('currAvgPerManDay');
+      expect(
+        data.summary.effectiveDayGap.estimatedDayGapImpact +
+          data.summary.effectiveDayGap.performanceDeltaPack
+      ).toBe(data.summary.effectiveDayGap.totalGapVolume);
+      expect(data.brandSummary.totals.currVolume).toBe(data.summary.volume.realisasiMtd);
 
       expect(Array.isArray(data.brandSummary.dayHeaders)).toBe(true);
       expect(data.brandSummary.dayHeaders.length).toBe(15);
@@ -426,6 +433,9 @@ describe('Weekly District Report API Tests', () => {
         );
         expect(brandRes.status).toBe(200);
         expect(brandRes.data.data.header.brandId).toBe(brandId);
+        expect(brandRes.data.data.header.hasVolumeTarget).toBe(false);
+        expect(brandRes.data.data.summary.volume.targetMtd).toBe(0);
+        expect(brandRes.data.data.summary.volume.pacingStatus).toBe('NO_TARGET');
         expect(brandRes.data.data.brandSummary.rows.length).toBe(1);
         expect(brandRes.data.data.header.availableBrands.length).toBeGreaterThan(1);
       }
